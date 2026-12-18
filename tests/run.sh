@@ -21,6 +21,7 @@ mkdir -p "$MISE_GROUPS_DIR" "$MISE_CONF_D" "$TMP/bin"
 # `mise ls --json <tool>`   -> print a "source" for tools listed (one per
 #                              line) in $TMP/still_used, {} otherwise
 # `mise uninstall --all <t>`-> log the tool name
+# `mise config ls --json`   -> print the JSON fixture in $TMP/mise_config_ls.json
 cat > "$TMP/bin/mise" <<EOF
 #!/bin/bash
 case "\$1" in
@@ -36,6 +37,11 @@ case "\$1" in
     fi
     ;;
   uninstall) echo "\${3:-}" >> "$TMP/uninstalled.log" ;;
+  config)
+    if [[ "\${2:-}" == "ls" && "\${3:-}" == "--json" ]]; then
+      cat "$TMP/mise_config_ls.json"
+    fi
+    ;;
 esac
 exit 0
 EOF
@@ -43,6 +49,7 @@ chmod +x "$TMP/bin/mise"
 export PATH="$TMP/bin:$PATH"
 : > "$TMP/still_used"
 echo '{}' > "$TMP/mise_ls.json"
+echo '[]' > "$TMP/mise_config_ls.json"
 
 # --- fixtures ------------------------------------------------------------
 cat > "$MISE_GROUPS_DIR/alpha.toml" <<'EOF'
@@ -224,6 +231,125 @@ check_not_contains "sync does not resurrect assigned tools" 'new-tool =' "$other
 
 [[ -L "$MISE_CONF_D/beta.toml" ]] && r=yes || r=no
 check "sync and assign leave conf.d links alone" "yes" "$r"
+
+# --- migrate --------------------------------------------------------------
+# migrate removes duplicates only when an enabled group already manages the
+# tool. It is a dry run unless --apply is given.
+cat >> "$MISE_GROUPS_DIR/media.toml" <<'EOF'
+diff-tool = "1.0.0"
+option-tool = "latest"
+EOF
+"$MG" enable --no-install media others >/dev/null
+
+cat > "$MISE_CONF_D/manual.toml" <<'EOF'
+[tools]
+diff-tool = "9.9.9"
+option-tool = { version = "latest", allow_builds = ["demo"] }
+manual-only = "latest"
+new-tool = "1.2.3"
+stale-tool = "latest"
+tool-a = "latest"
+EOF
+cat > "$TMP/mise_config_ls.json" <<EOF
+[
+  {"path":"$MISE_CONF_D/manual.toml","tools":["diff-tool","option-tool","manual-only","new-tool","stale-tool","tool-a"]},
+  {"path":"$MISE_CONF_D/media.toml","tools":["diff-tool","new-tool"]},
+  {"path":"$MISE_CONF_D/others.toml","tools":["stale-tool"]},
+  {"path":"/etc/mise/config.toml","tools":["new-tool"]}
+]
+EOF
+
+before="$(cat "$MISE_CONF_D/manual.toml")"
+out="$("$MG" migrate 2>"$TMP/migrate.err")"
+err="$(cat "$TMP/migrate.err")"
+check_contains "migrate dry run plans a managed tool" "would remove new-tool from $MISE_CONF_D/manual.toml (managed by media)" "$out"
+check_contains "migrate dry run plans others tool" "would remove stale-tool from $MISE_CONF_D/manual.toml (managed by others)" "$out"
+check_contains "migrate dry run reports count" "4 entries would be removed from 1 config files (dry run; use --apply)" "$out"
+check_contains "migrate skips system config" "skipped new-tool in /etc/mise/config.toml (outside user config)" "$out"
+check_contains "migrate warns about different pins" 'warning: diff-tool is "9.9.9" in '"$MISE_CONF_D"'/manual.toml but "1.0.0" in group media' "$err"
+check_contains "migrate warns when inline options would be lost" 'warning: option-tool is { version = "latest", allow_builds = ["demo"] }' "$err"
+check_not_contains "migrate ignores unmanaged tools" 'would remove manual-only' "$out"
+check_not_contains "migrate ignores tools in disabled groups" 'would remove tool-a' "$out"
+check "migrate dry run changes nothing" "$before" "$(cat "$MISE_CONF_D/manual.toml")"
+compgen -G "$MISE_CONF_D/manual.toml.bak.*" >/dev/null && r=yes || r=no
+check "migrate dry run makes no backup" "no" "$r"
+
+out="$("$MG" migrate new-tool 2>/dev/null)"
+check_contains "migrate can filter tools" "1 entries would be removed" "$out"
+check_not_contains "migrate filter excludes other tools" 'would remove stale-tool' "$out"
+
+out="$("$MG" migrate --apply 2>"$TMP/migrate-apply.err")"
+check_contains "migrate apply removes new-tool" "removed new-tool from $MISE_CONF_D/manual.toml" "$out"
+check_contains "migrate apply removes stale-tool" "removed stale-tool from $MISE_CONF_D/manual.toml" "$out"
+check_contains "migrate apply reports count" "4 entries removed from 1 config files" "$out"
+manual="$(cat "$MISE_CONF_D/manual.toml")"
+check_not_contains "migrate removes duplicate new-tool" 'new-tool =' "$manual"
+check_not_contains "migrate removes duplicate stale-tool" 'stale-tool =' "$manual"
+check_not_contains "migrate removes differing pin" 'diff-tool =' "$manual"
+check_not_contains "migrate removes differing inline table" 'option-tool =' "$manual"
+check_contains "migrate keeps unmanaged tools" 'manual-only = "latest"' "$manual"
+check_contains "migrate keeps tools in disabled groups" 'tool-a = "latest"' "$manual"
+compgen -G "$MISE_CONF_D/manual.toml.bak.*" >/dev/null && r=yes || r=no
+check "migrate apply writes a backup" "yes" "$r"
+backup="$(ls "$MISE_CONF_D"/manual.toml.bak.* | head -1)"
+check_contains "backup keeps the original entry" 'new-tool = "1.2.3"' "$(cat "$backup")"
+check_contains "migrate does not edit the target group" 'diff-tool = "1.0.0"' "$(cat "$MISE_GROUPS_DIR/media.toml")"
+
+out="$("$MG" migrate 2>/dev/null)"
+check_contains "migrate is clean after applying" "nothing to migrate" "$out"
+
+cat > "$TMP/manual-target.toml" <<'EOF'
+[tools]
+new-tool = "1.2.3"
+linked-only = "latest"
+EOF
+ln -s "$TMP/manual-target.toml" "$MISE_CONF_D/linked.toml"
+printf 'new-tool = "1.2.3"\n' >> "$MISE_CONF_D/manual.toml"
+cat > "$TMP/mise_config_ls.json" <<EOF
+[
+  {"path":"$MISE_CONF_D/manual.toml","tools":["new-tool"]},
+  {"path":"$MISE_CONF_D/linked.toml","tools":["new-tool","linked-only"]}
+]
+EOF
+out="$("$MG" migrate --apply new-tool)"
+check_contains "migrate apply accepts a tool filter" "removed new-tool from $MISE_CONF_D/linked.toml" "$out"
+check_contains "migrate handles multiple files" "2 entries removed from 2 config files" "$out"
+check_not_contains "migrate removes the tool from every user file" 'new-tool =' "$(cat "$MISE_CONF_D/manual.toml")"
+check_not_contains "migrate edits a symlinked config target" 'new-tool =' "$(cat "$TMP/manual-target.toml")"
+check_contains "migrate keeps other tools in symlinked target" 'linked-only = "latest"' "$(cat "$TMP/manual-target.toml")"
+compgen -G "$TMP/manual-target.toml.bak.*" >/dev/null && r=yes || r=no
+check "migrate backs up the symlink target" "yes" "$r"
+[[ -L "$MISE_CONF_D/linked.toml" ]] && r=yes || r=no
+check "migrate preserves the config symlink" "yes" "$r"
+
+cat > "$MISE_GROUPS_DIR/broken.toml" <<'EOF'
+[tools]
+broken-tool = "latest"
+EOF
+ln -s "$MISE_GROUPS_DIR/missing.toml" "$MISE_CONF_D/broken.toml"
+printf 'broken-tool = "latest"\n' >> "$MISE_CONF_D/manual.toml"
+cat > "$TMP/mise_config_ls.json" <<EOF
+[
+  {"path":"$MISE_CONF_D/manual.toml","tools":["broken-tool"]}
+]
+EOF
+out="$("$MG" migrate 2>"$TMP/migrate-broken.err")"
+err="$(cat "$TMP/migrate-broken.err")"
+check_contains "migrate warns about a dangling group link" "warning: ignoring broken because $MISE_CONF_D/broken.toml does not resolve to its group file" "$err"
+check_not_contains "migrate ignores tools behind a dangling group link" 'would remove broken-tool' "$out"
+
+mkdir -p "$TMP/home/.config/mise"
+cat > "$TMP/home/.config/mise/config.toml" <<'EOF'
+[tools]
+new-tool = "1.2.3"
+EOF
+cat > "$TMP/mise_config_ls.json" <<EOF
+[
+  {"path":"$TMP/home/.config/mise/config.toml","tools":["new-tool"]}
+]
+EOF
+out="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/home/.config" "$MG" migrate 2>/dev/null)"
+check_contains "migrate accepts the home mise config" "would remove new-tool from $TMP/home/.config/mise/config.toml" "$out"
 
 # --- enable-time version conflicts ---------------------------------------
 # Separate groups dir and conf.d so the fixtures above stay as they are.

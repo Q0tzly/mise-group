@@ -88,6 +88,11 @@ func run(args []string) int {
 			return 1
 		}
 		return cmdAssign(args[1:])
+	case "migrate":
+		if !requireGroupsDir() {
+			return 1
+		}
+		return cmdMigrate(args[1:])
 	case "names":
 		if !requireGroupsDir() {
 			return 1
@@ -146,6 +151,7 @@ func usage() {
        mise-group sync
        mise-group create <group>...
        mise-group assign --to <group> <tool>...
+       mise-group migrate [--dry-run|--apply] [tool]...
        mise-group names
        mise-group version
 
@@ -153,6 +159,8 @@ Groups are TOML files in %s
 (set MISE_GROUPS_DIR to use another directory).
 sync regenerates the catch-all "others" group from tools mise knows
 that are not in any other group; it never edits existing mise config files.
+migrate is a dry run unless --apply is given; it removes duplicates from
+hand-written user config only when an enabled group already manages them.
 `, groupsDir)
 }
 
