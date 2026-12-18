@@ -17,6 +17,7 @@ mkdir -p "$MISE_GROUPS_DIR" "$MISE_CONF_D" "$TMP/bin"
 
 # --- stub mise -----------------------------------------------------------
 # `mise install`            -> log the call
+# `mise ls --json`          -> print the JSON fixture in $TMP/mise_ls.json
 # `mise ls --json <tool>`   -> print a "source" for tools listed (one per
 #                              line) in $TMP/still_used, {} otherwise
 # `mise uninstall --all <t>`-> log the tool name
@@ -26,7 +27,9 @@ case "\$1" in
   install) echo install >> "$TMP/mise.log" ;;
   ls)
     tool="\${3:-}"
-    if grep -qx "\$tool" "$TMP/still_used" 2>/dev/null; then
+    if [[ -z "\$tool" ]]; then
+      cat "$TMP/mise_ls.json"
+    elif grep -qx "\$tool" "$TMP/still_used" 2>/dev/null; then
       echo '{"source":{"type":"mise.toml","path":"other.toml"}}'
     else
       echo '{}'
@@ -39,6 +42,7 @@ EOF
 chmod +x "$TMP/bin/mise"
 export PATH="$TMP/bin:$PATH"
 : > "$TMP/still_used"
+echo '{}' > "$TMP/mise_ls.json"
 
 # --- fixtures ------------------------------------------------------------
 cat > "$MISE_GROUPS_DIR/alpha.toml" <<'EOF'
@@ -65,6 +69,13 @@ check_contains() { # check_contains <name> <needle> <haystack>
   case "$3" in
     *"$2"*) pass=$((pass+1)); echo "ok - $1" ;;
     *) fail=$((fail+1)); echo "FAIL - $1: missing [$2] in [$3]" >&2 ;;
+  esac
+}
+
+check_not_contains() { # check_not_contains <name> <needle> <haystack>
+  case "$3" in
+    *"$2"*) fail=$((fail+1)); echo "FAIL - $1: unexpected [$2] in [$3]" >&2 ;;
+    *) pass=$((pass+1)); echo "ok - $1" ;;
   esac
 }
 
@@ -110,6 +121,109 @@ check_contains "missing groups dir message" "no groups directory" "$out"
 
 # version command works (value is "dev" outside release builds)
 check_contains "version" "mise-group " "$("$MG" version)"
+
+# --- sync / create / assign ----------------------------------------------
+# sync builds others from every tool in `mise ls --json` that is not already
+# cataloged in another group. Existing mise config files are never edited.
+cat > "$TMP/mise_ls.json" <<'EOF'
+{
+  "tool-a": [
+    {"requested_version": "latest", "active": true, "installed": true}
+  ],
+  "new-tool": [
+    {"requested_version": "0.9.0", "active": false, "installed": true},
+    {"requested_version": "1.2.3", "active": true, "installed": true}
+  ],
+  "cargo:new-crate": [
+    {"version": "0.13.2", "active": false, "installed": true}
+  ],
+  "stale-tool": [
+    {"version": "0.1.0", "active": false, "installed": true}
+  ],
+  "multi-a": [
+    {"requested_version": "1.0.0", "active": true, "installed": true}
+  ],
+  "multi-b": [
+    {"version": "2.0.0", "active": false, "installed": true}
+  ]
+}
+EOF
+
+out="$("$MG" sync)"
+check "sync reports five ungrouped tools" "synced others (5 tools, 5 added, 0 removed)" "$out"
+others="$(cat "$MISE_GROUPS_DIR/others.toml")"
+check_not_contains "sync skips tools already in groups" 'tool-a =' "$others"
+check_contains "sync keeps requested version" 'new-tool = "1.2.3"' "$others"
+check_contains "sync quotes backend tool keys" '"cargo:new-crate" = "latest"' "$others"
+check_contains "sync adopts installed-only tools as latest" 'stale-tool = "latest"' "$others"
+
+out="$("$MG" create media)"
+check "create prints group" "created media" "$out"
+check "create writes an empty tools table" "[tools]" "$(cat "$MISE_GROUPS_DIR/media.toml")"
+"$MG" create media >/dev/null 2>&1 && r=ok || r=error
+check "create rejects an existing group" "error" "$r"
+
+out="$("$MG" assign --to media new-tool)"
+check "assign prints destination" "assigned new-tool to media" "$out"
+media="$(cat "$MISE_GROUPS_DIR/media.toml")"
+others="$(cat "$MISE_GROUPS_DIR/others.toml")"
+check_contains "assign copies the version" 'new-tool = "1.2.3"' "$media"
+check_not_contains "assign removes the tool from others" 'new-tool =' "$others"
+
+"$MG" assign --to media 'cargo:new-crate' >/dev/null
+media="$(cat "$MISE_GROUPS_DIR/media.toml")"
+check_contains "assign preserves quoted backend tool keys" '"cargo:new-crate" = "latest"' "$media"
+
+out="$("$MG" assign --to media multi-a multi-b)"
+check_contains "assign handles multiple tools" 'assigned multi-b to media' "$out"
+media="$(cat "$MISE_GROUPS_DIR/media.toml")"
+others="$(cat "$MISE_GROUPS_DIR/others.toml")"
+check_contains "multi assign keeps the first version" 'multi-a = "1.0.0"' "$media"
+check_contains "multi assign adopts installed-only as latest" 'multi-b = "latest"' "$media"
+check_not_contains "multi assign removes tools from others" 'multi-a =' "$others"
+
+r=ok
+"$MG" assign --to media multi-a >/dev/null || r=error
+check "assign to the current group is idempotent" "ok" "$r"
+"$MG" assign media multi-a >/dev/null 2>&1 && r=ok || r=error
+check "assign requires --to" "error" "$r"
+
+cat > "$MISE_GROUPS_DIR/commented.toml" <<'EOF'
+# Group files may annotate the tools table.
+[ tools ] # primary tools
+EOF
+"$MG" assign --to commented tool-b >/dev/null
+commented="$(cat "$MISE_GROUPS_DIR/commented.toml")"
+beta="$(cat "$MISE_GROUPS_DIR/beta.toml")"
+check "assign does not duplicate the tools header" "1" "$(printf '%s\n' "$commented" | grep -c '^[[:space:]]*\[[[:space:]]*tools[[:space:]]*\]')"
+check_contains "assign writes under a commented tools header" 'tool-b = "latest"' "$commented"
+check_not_contains "assign removes the tool from beta" 'tool-b' "$beta"
+
+cat > "$MISE_GROUPS_DIR/gamma.toml" <<'EOF'
+[tools]
+"table-tool" = { version = "2.0.0", os = ["linux"] }
+EOF
+"$MG" assign --to media table-tool >/dev/null
+media="$(cat "$MISE_GROUPS_DIR/media.toml")"
+gamma="$(cat "$MISE_GROUPS_DIR/gamma.toml")"
+check_contains "assign preserves inline table values" 'table-tool = { version = "2.0.0", os = ["linux"] }' "$media"
+check_not_contains "assign removes tools from their old group" 'table-tool' "$gamma"
+
+before="$media"
+"$MG" assign --to media nope >/dev/null 2>&1 && r=ok || r=error
+check "assign unknown tool fails" "error" "$r"
+check "assign unknown tool changes nothing" "$before" "$(cat "$MISE_GROUPS_DIR/media.toml")"
+
+"$MG" assign --to ../escape new-tool >/dev/null 2>&1 && r=ok || r=error
+check "assign rejects path-like group names" "error" "$r"
+
+out="$("$MG" sync)"
+others="$(cat "$MISE_GROUPS_DIR/others.toml")"
+check_contains "sync keeps remaining ungrouped tool" 'stale-tool = "latest"' "$others"
+check_not_contains "sync does not resurrect assigned tools" 'new-tool =' "$others"
+
+[[ -L "$MISE_CONF_D/beta.toml" ]] && r=yes || r=no
+check "sync and assign leave conf.d links alone" "yes" "$r"
 
 # --- enable-time version conflicts ---------------------------------------
 # Separate groups dir and conf.d so the fixtures above stay as they are.

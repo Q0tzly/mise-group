@@ -4,7 +4,8 @@
 // enabled when ~/.config/mise/conf.d/<name>.toml links to its file, so the
 // enabled set needs no state file of its own: files that are only listed
 // in the groups directory are a catalog of tools you may install later,
-// and nothing is installed until a group is enabled.
+// and nothing is installed until a group is enabled. The one generated
+// file is others.toml, rebuilt by sync as a catch-all for uncataloged tools.
 //
 // Groups directory resolution, first match wins:
 //  1. $MISE_GROUPS_DIR
@@ -19,6 +20,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -71,6 +73,21 @@ func run(args []string) int {
 			return 1
 		}
 		return cmdDisable(args[1:])
+	case "sync":
+		if !requireGroupsDir() {
+			return 1
+		}
+		return cmdSync(args[1:])
+	case "create":
+		if !requireGroupsDir() {
+			return 1
+		}
+		return cmdCreate(args[1:])
+	case "assign":
+		if !requireGroupsDir() {
+			return 1
+		}
+		return cmdAssign(args[1:])
 	case "names":
 		if !requireGroupsDir() {
 			return 1
@@ -126,11 +143,16 @@ func usage() {
 	fmt.Printf(`usage: mise-group list
        mise-group enable [--no-install] <group>...
        mise-group disable <group>...
+       mise-group sync
+       mise-group create <group>...
+       mise-group assign --to <group> <tool>...
        mise-group names
        mise-group version
 
 Groups are TOML files in %s
 (set MISE_GROUPS_DIR to use another directory).
+sync regenerates the catch-all "others" group from tools mise knows
+that are not in any other group; it never edits existing mise config files.
 `, groupsDir)
 }
 
@@ -144,6 +166,10 @@ func requireGroupsDir() bool {
 }
 
 func groupFile(name string) (string, bool) {
+	if !validGroupName(name) {
+		fmt.Fprintf(os.Stderr, "invalid group name: %s\n", name)
+		return "", false
+	}
 	f := filepath.Join(groupsDir, name+".toml")
 	if st, err := os.Stat(f); err != nil || st.IsDir() {
 		fmt.Fprintf(os.Stderr, "unknown group: %s (see: mise-group list)\n", name)
@@ -176,6 +202,12 @@ func allGroups() []string {
 
 var keyRe = regexp.MustCompile(`^("[^"]+"|[A-Za-z0-9_.:@\/-]+)\s*=`)
 
+var toolsHeaderRe = regexp.MustCompile(`^\[\s*tools\s*\]\s*(?:#.*)?$`)
+
+func isToolsHeader(trimmed string) bool {
+	return toolsHeaderRe.MatchString(trimmed)
+}
+
 var (
 	stringValueRe  = regexp.MustCompile(`^"([^"]*)"`)
 	tableVersionRe = regexp.MustCompile(`\bversion\s*=\s*"([^"]*)"`)
@@ -186,30 +218,59 @@ type toolPin struct {
 	version string // empty when the value has no comparable version
 }
 
-// toolPinsOf returns the [tools] entries of a group file, in file order.
+type toolEntry struct {
+	tool    string
+	version string // empty when the value has no comparable version
+	value   string // raw TOML value, preserved when moving entries between groups
+}
+
+func parseToolLine(trimmed string) (toolEntry, bool) {
+	m := keyRe.FindStringSubmatch(trimmed)
+	if m == nil {
+		return toolEntry{}, false
+	}
+	value := strings.TrimSpace(trimmed[len(m[0]):])
+	tool := strings.Trim(m[1], `"`)
+	return toolEntry{tool: tool, version: pinVersion(value), value: value}, true
+}
+
+// toolEntriesOfStrict returns the [tools] entries of a group file, in file order.
 // Values may be strings ("latest") or inline tables ({ version = ... }).
-func toolPinsOf(path string) []toolPin {
+func toolEntriesOfStrict(path string) ([]toolEntry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	var pins []toolPin
+	var entries []toolEntry
 	inTools := false
 	for _, line := range strings.Split(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") {
-			inTools = trimmed == "[tools]"
+			inTools = isToolsHeader(trimmed)
 			continue
 		}
 		if !inTools || trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		m := keyRe.FindStringSubmatch(trimmed)
-		if m == nil {
-			continue
+		if entry, ok := parseToolLine(trimmed); ok {
+			entries = append(entries, entry)
 		}
-		value := strings.TrimSpace(trimmed[len(m[0]):])
-		pins = append(pins, toolPin{tool: strings.Trim(m[1], `"`), version: pinVersion(value)})
+	}
+	return entries, nil
+}
+
+// toolEntriesOf returns entries for legacy read-only paths that historically
+// treated missing or unreadable group files as empty.
+func toolEntriesOf(path string) []toolEntry {
+	entries, _ := toolEntriesOfStrict(path)
+	return entries
+}
+
+// toolPinsOf returns the [tools] entries of a group file, in file order.
+func toolPinsOf(path string) []toolPin {
+	var pins []toolPin
+	for _, entry := range toolEntriesOf(path) {
+		pins = append(pins, toolPin{tool: entry.tool, version: entry.version})
 	}
 	return pins
 }
@@ -233,6 +294,406 @@ func toolsOf(path string) []string {
 		tools = append(tools, p.tool)
 	}
 	return tools
+}
+
+const othersGroup = "others"
+
+var (
+	bareKeyRe   = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	groupNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+)
+
+func validGroupName(name string) bool {
+	return groupNameRe.MatchString(name) && !strings.HasSuffix(name, ".") && !strings.Contains(name, "..")
+}
+
+func tomlString(value string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range value {
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func tomlKey(tool string) string {
+	if bareKeyRe.MatchString(tool) {
+		return tool
+	}
+	return tomlString(tool)
+}
+
+func formatToolEntry(tool, value string) string {
+	if strings.TrimSpace(value) == "" {
+		value = tomlString("latest")
+	}
+	return tomlKey(tool) + " = " + value
+}
+
+func readLines(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	text := strings.TrimSuffix(string(data), "\n")
+	if text == "" {
+		return []string{}, nil
+	}
+	return strings.Split(text, "\n"), nil
+}
+
+func writeLines(path string, lines []string) error {
+	text := strings.Join(lines, "\n")
+	if len(lines) > 0 {
+		text += "\n"
+	}
+	return os.WriteFile(path, []byte(text), 0o644)
+}
+
+func findToolsSection(lines []string) (start, end int) {
+	start = -1
+	end = len(lines)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "[") {
+			continue
+		}
+		if start == -1 {
+			if isToolsHeader(trimmed) {
+				start = i
+			}
+			continue
+		}
+		end = i
+		break
+	}
+	return start, end
+}
+
+func removeToolFromLines(lines []string, tool string) []string {
+	start, end := findToolsSection(lines)
+	if start == -1 {
+		return lines
+	}
+	out := make([]string, 0, len(lines))
+	out = append(out, lines[:start+1]...)
+	for _, line := range lines[start+1 : end] {
+		if entry, ok := parseToolLine(strings.TrimSpace(line)); ok && entry.tool == tool {
+			continue
+		}
+		out = append(out, line)
+	}
+	out = append(out, lines[end:]...)
+	return out
+}
+
+func equalLines(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func removeToolFromFile(path, tool string) error {
+	lines, err := readLines(path)
+	if err != nil {
+		return err
+	}
+	without := removeToolFromLines(lines, tool)
+	if equalLines(lines, without) {
+		return nil
+	}
+	return writeLines(path, without)
+}
+
+func upsertToolToFile(path string, entry toolEntry) error {
+	lines, err := readLines(path)
+	if err != nil {
+		return err
+	}
+	line := formatToolEntry(entry.tool, entry.value)
+	start, end := findToolsSection(lines)
+	if start == -1 {
+		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "[tools]", line)
+		return writeLines(path, lines)
+	}
+
+	replaced := false
+	for i := start + 1; i < end; i++ {
+		if existing, ok := parseToolLine(strings.TrimSpace(lines[i])); ok && existing.tool == entry.tool {
+			lines[i] = line
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		insert := end
+		for insert > start+1 && strings.TrimSpace(lines[insert-1]) == "" {
+			insert--
+		}
+		lines = append(lines, "")
+		copy(lines[insert+1:], lines[insert:])
+		lines[insert] = line
+	}
+	return writeLines(path, lines)
+}
+
+type miseToolVersion struct {
+	RequestedVersion string `json:"requested_version"`
+	Active           bool   `json:"active"`
+}
+
+// miseToolSpecs returns every tool mise knows, using the requested version
+// when there is one and "latest" for tools that are only installed.
+func miseToolSpecs() (map[string]string, error) {
+	out, err := exec.Command("mise", "ls", "--json").Output()
+	if err != nil {
+		return nil, err
+	}
+	var versions map[string][]miseToolVersion
+	if err := json.Unmarshal(out, &versions); err != nil {
+		return nil, err
+	}
+	specs := make(map[string]string, len(versions))
+	for tool, installs := range versions {
+		spec := ""
+		fallback := ""
+		for _, install := range installs {
+			if install.RequestedVersion == "" {
+				continue
+			}
+			if fallback == "" {
+				fallback = install.RequestedVersion
+			}
+			if install.Active {
+				spec = install.RequestedVersion
+				break
+			}
+		}
+		if spec == "" {
+			spec = fallback
+		}
+		if spec == "" {
+			spec = "latest"
+		}
+		specs[tool] = spec
+	}
+	return specs, nil
+}
+
+func cmdSync(args []string) int {
+	if len(args) != 0 {
+		usage()
+		return 1
+	}
+	specs, err := miseToolSpecs()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mise ls --json: %v\n", err)
+		return 1
+	}
+
+	cataloged := make(map[string]bool)
+	for _, group := range allGroups() {
+		if group == othersGroup {
+			continue
+		}
+		path := filepath.Join(groupsDir, group+".toml")
+		entries, err := toolEntriesOfStrict(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
+			return 1
+		}
+		for _, entry := range entries {
+			cataloged[entry.tool] = true
+		}
+	}
+
+	var tools []string
+	for tool := range specs {
+		if !cataloged[tool] {
+			tools = append(tools, tool)
+		}
+	}
+	sort.Strings(tools)
+
+	othersPath := filepath.Join(groupsDir, othersGroup+".toml")
+	previous := make(map[string]bool)
+	if entries, err := toolEntriesOfStrict(othersPath); err == nil {
+		for _, entry := range entries {
+			previous[entry.tool] = true
+		}
+	} else if !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", othersPath, err)
+		return 1
+	}
+	current := make(map[string]bool, len(tools))
+	lines := []string{
+		"# Generated by mise-group sync. Move tools with `mise-group assign`.",
+		"[tools]",
+	}
+	if len(tools) > 0 {
+		lines = append(lines, "")
+	}
+	for _, tool := range tools {
+		current[tool] = true
+		lines = append(lines, formatToolEntry(tool, tomlString(specs[tool])))
+	}
+
+	added, removed := 0, 0
+	for tool := range current {
+		if !previous[tool] {
+			added++
+		}
+	}
+	for tool := range previous {
+		if !current[tool] {
+			removed++
+		}
+	}
+	if err := writeLines(othersPath, lines); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("synced others (%d tools, %d added, %d removed)\n", len(tools), added, removed)
+	return 0
+}
+
+func cmdCreate(args []string) int {
+	if len(args) == 0 {
+		usage()
+		return 1
+	}
+	for _, name := range args {
+		if !validGroupName(name) {
+			fmt.Fprintf(os.Stderr, "invalid group name: %s\n", name)
+			return 1
+		}
+		path := filepath.Join(groupsDir, name+".toml")
+		if _, err := os.Stat(path); err == nil {
+			fmt.Fprintf(os.Stderr, "group already exists: %s\n", name)
+			return 1
+		} else if !os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+	}
+	for _, name := range args {
+		path := filepath.Join(groupsDir, name+".toml")
+		if err := writeLines(path, []string{"[tools]"}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Printf("created %s\n", name)
+	}
+	return 0
+}
+
+func cmdAssign(args []string) int {
+	if len(args) < 3 || args[0] != "--to" {
+		fmt.Fprintln(os.Stderr, "usage: mise-group assign --to <group> <tool>...")
+		return 1
+	}
+	target := args[1]
+	targetFile, ok := groupFile(target)
+	if !ok {
+		return 1
+	}
+	if target == othersGroup {
+		fmt.Fprintln(os.Stderr, "warning: others is regenerated by mise-group sync")
+	}
+
+	seen := make(map[string]bool)
+	var tools []string
+	for _, tool := range args[2:] {
+		if !seen[tool] {
+			seen[tool] = true
+			tools = append(tools, tool)
+		}
+	}
+
+	catalog := make(map[string]toolEntry)
+	for _, group := range allGroups() {
+		path := filepath.Join(groupsDir, group+".toml")
+		entries, err := toolEntriesOfStrict(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
+			return 1
+		}
+		for _, entry := range entries {
+			if _, exists := catalog[entry.tool]; !exists {
+				catalog[entry.tool] = entry
+			}
+		}
+	}
+
+	var specs map[string]string
+	entries := make([]toolEntry, 0, len(tools))
+	var missing []string
+	for _, tool := range tools {
+		if entry, exists := catalog[tool]; exists {
+			entries = append(entries, entry)
+			continue
+		}
+		if specs == nil {
+			var err error
+			specs, err = miseToolSpecs()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "mise ls --json: %v\n", err)
+				return 1
+			}
+		}
+		if spec, exists := specs[tool]; exists {
+			entries = append(entries, toolEntry{tool: tool, version: spec, value: tomlString(spec)})
+			continue
+		}
+		missing = append(missing, tool)
+	}
+	if len(missing) > 0 {
+		for _, tool := range missing {
+			fmt.Fprintf(os.Stderr, "unknown tool: %s (not in any group or mise ls)\n", tool)
+		}
+		return 1
+	}
+
+	groups := allGroups()
+	for _, entry := range entries {
+		if err := upsertToolToFile(targetFile, entry); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		for _, group := range groups {
+			if group == target {
+				continue
+			}
+			if err := removeToolFromFile(filepath.Join(groupsDir, group+".toml"), entry.tool); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+		}
+		fmt.Printf("assigned %s to %s\n", entry.tool, target)
+	}
+	return 0
 }
 
 func cmdList() int {

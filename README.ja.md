@@ -48,9 +48,14 @@ mise-group list                  # 一覧（[x] が有効）
 mise-group enable media          # 有効化して mise install
 mise-group enable --no-install media  # リンクだけ作る
 mise-group disable media         # 無効化して、そのグループ固有のツールを削除
+mise-group sync                  # 未分類ツールを集めて others グループを再生成
+mise-group create media          # 空のグループを作る
+mise-group assign --to media ffmpeg  # ffmpeg を media グループへ移す
 mise-group names                 # グループ名だけ（スクリプト用）
 ```
 
+- `sync` は `mise ls --json` を読み、`others` 以外のどのグループにも入っていないツールを `others.toml` に書き出す。設定済みのツールとインストールだけされているツールの両方が対象で、設定済みなら要求バージョンを引き継ぎ、インストールだけなら `latest` にする。`others.toml` は生成ファイルなので、手で編集せず `assign` でツールを移す。`sync` が既存の `config.toml` や `conf.d` を書き換えることはない。`sync` と `assign` はカタログだけを編集するので、グループを有効化するときは別途 `enable` を使う
+- `assign --to <group> <tool>...` はグループ間でツールを移し、バージョン指定を保つ。まだどのグループにも入っていなくても、`mise ls` が知っているツールなら直接割り当てられる。グループ名は ASCII の英数字・`.`・`_`・`-` が使える。先頭は英数字で、`.` は連続させたり末尾に置いたりできない
 - `disable` は、他の有効な設定にも載っているツールは消さない
 - 有効な2つのグループが**同じツールの異なるバージョン**を指定した場合、競合の解決は mise 本体の仕様に従う：`conf.d/` 内でファイル名が辞書順で最後のファイルのバージョンが勝ち（`zzz.toml` が `aaa.toml` に勝つ）、バージョンの新旧は無関係で、mise 側に警告は出ない。ただし `mise-group enable` は、有効化したグループがこの競合を作る場合に警告を出す（有効化自体は行う）。勝った側のグループを無効化すると、もう一方の pin が要求バージョンになる。その際、他の設定がまだツールを載せている限りアンインストールはされないが、そのバージョンが未インストールなら次の `mise install` まで missing 扱いになる。mise 2026.11.5 で実測確認済み
 - グループ用ディレクトリの場所は環境変数で変えられる：

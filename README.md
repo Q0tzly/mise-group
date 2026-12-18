@@ -48,9 +48,14 @@ mise-group list                  # list groups ([x] = enabled)
 mise-group enable media          # enable and run mise install
 mise-group enable --no-install media  # just create the link
 mise-group disable media         # disable and remove tools unique to that group
+mise-group sync                  # regenerate the catch-all "others" group
+mise-group create media          # create an empty group
+mise-group assign --to media ffmpeg  # move ffmpeg into the media group
 mise-group names                 # group names only (for scripts)
 ```
 
+- `sync` scans `mise ls --json` and writes tools that are not in any non-`others` group to `others.toml`. Both configured tools and installed-only tools are included; configured tools keep their requested version, while installed-only tools use `latest`. `others.toml` is generated, so move tools out of it with `assign` instead of editing it by hand. `sync` never edits your existing `config.toml` or `conf.d` files. `sync` and `assign` only edit the catalog; use `enable` separately to activate a group
+- `assign --to <group> <tool>...` moves tools between groups and preserves their version specifications. A tool that is not in any group yet can be assigned directly if `mise ls` knows it. Group names may use ASCII letters, digits, `.`, `_`, and `-`; they must start with a letter or digit, and dots cannot repeat or appear at the end
 - `disable` never removes tools that also appear in other still-enabled configs
 - If two enabled groups pin **different versions of the same tool**, mise resolves the conflict itself: the version from the file whose name sorts last in `conf.d/` wins (`zzz.toml` beats `aaa.toml`), regardless of which version is newer, and mise gives no warning. `mise-group enable` prints a warning when the group it enables creates such a conflict, but still enables it. Disabling the winning group then makes the other group's pin the requested version — nothing is uninstalled while another config still lists the tool, but if that version was never installed it shows as missing until the next `mise install`. Verified with mise 2026.11.5
 - The directories can be changed with environment variables:

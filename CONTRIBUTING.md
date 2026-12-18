@@ -5,7 +5,7 @@ Issues and pull requests are welcome. This is a small project maintained on a be
 ## Before you start
 
 - For anything larger than a small fix, please open an issue first so we can agree on the direction.
-- Keep changes small and focused. The CLI intentionally has a tiny surface: `list`, `enable`, `disable`, and `names`.
+- Keep changes small and focused. The CLI intentionally has a small surface: `list`, `enable`, `disable`, `sync`, `create`, `assign`, and `names`.
 
 ## Development
 
