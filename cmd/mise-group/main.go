@@ -93,6 +93,11 @@ func run(args []string) int {
 			return 1
 		}
 		return cmdMigrate(args[1:])
+	case "doctor":
+		if !requireGroupsDir() {
+			return 1
+		}
+		return cmdDoctor(args[1:])
 	case "names":
 		if !requireGroupsDir() {
 			return 1
@@ -148,10 +153,11 @@ func usage() {
 	fmt.Printf(`usage: mise-group list
        mise-group enable [--no-install] <group>...
        mise-group disable <group>...
-       mise-group sync
+       mise-group sync [--check]
        mise-group create <group>...
        mise-group assign --to <group> <tool>...
        mise-group migrate [--dry-run|--apply] [tool]...
+       mise-group doctor
        mise-group names
        mise-group version
 
@@ -161,6 +167,7 @@ sync regenerates the catch-all "others" group from tools mise knows
 that are not in any other group; it never edits existing mise config files.
 migrate is a dry run unless --apply is given; it removes duplicates from
 hand-written user config only when an enabled group already manages them.
+doctor checks links, version conflicts, others freshness, and duplicates.
 `, groupsDir)
 }
 
@@ -510,15 +517,17 @@ func miseToolSpecs() (map[string]string, error) {
 	return specs, nil
 }
 
-func cmdSync(args []string) int {
-	if len(args) != 0 {
-		usage()
-		return 1
-	}
+type syncState struct {
+	tools   []string
+	lines   []string
+	added   int
+	removed int
+}
+
+func buildSyncState() (syncState, error) {
 	specs, err := miseToolSpecs()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "mise ls --json: %v\n", err)
-		return 1
+		return syncState{}, fmt.Errorf("mise ls --json: %w", err)
 	}
 
 	cataloged := make(map[string]bool)
@@ -529,8 +538,7 @@ func cmdSync(args []string) int {
 		path := filepath.Join(groupsDir, group+".toml")
 		entries, err := toolEntriesOfStrict(path)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", path, err)
-			return 1
+			return syncState{}, fmt.Errorf("%s: %w", path, err)
 		}
 		for _, entry := range entries {
 			cataloged[entry.tool] = true
@@ -552,8 +560,7 @@ func cmdSync(args []string) int {
 			previous[entry.tool] = true
 		}
 	} else if !os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "%s: %v\n", othersPath, err)
-		return 1
+		return syncState{}, fmt.Errorf("%s: %w", othersPath, err)
 	}
 	current := make(map[string]bool, len(tools))
 	lines := []string{
@@ -568,22 +575,65 @@ func cmdSync(args []string) int {
 		lines = append(lines, formatToolEntry(tool, tomlString(specs[tool])))
 	}
 
-	added, removed := 0, 0
+	state := syncState{tools: tools, lines: lines}
 	for tool := range current {
 		if !previous[tool] {
-			added++
+			state.added++
 		}
 	}
 	for tool := range previous {
 		if !current[tool] {
-			removed++
+			state.removed++
 		}
 	}
-	if err := writeLines(othersPath, lines); err != nil {
+	return state, nil
+}
+
+func othersUpToDate(lines []string) (bool, error) {
+	existing, err := readLines(filepath.Join(groupsDir, othersGroup+".toml"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return equalLines(existing, lines), nil
+}
+
+func cmdSync(args []string) int {
+	checkOnly := false
+	if len(args) == 1 && args[0] == "--check" {
+		checkOnly = true
+	} else if len(args) != 0 {
+		usage()
+		return 1
+	}
+
+	state, err := buildSyncState()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("synced others (%d tools, %d added, %d removed)\n", len(tools), added, removed)
+	othersPath := filepath.Join(groupsDir, othersGroup+".toml")
+	if checkOnly {
+		upToDate, err := othersUpToDate(state.lines)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", othersPath, err)
+			return 1
+		}
+		if upToDate {
+			fmt.Printf("others is up to date (%d tools)\n", len(state.tools))
+			return 0
+		}
+		fmt.Printf("others is stale: %d added, %d removed (run `mise-group sync`)\n", state.added, state.removed)
+		return 1
+	}
+
+	if err := writeLines(othersPath, state.lines); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("synced others (%d tools, %d added, %d removed)\n", len(state.tools), state.added, state.removed)
 	return 0
 }
 

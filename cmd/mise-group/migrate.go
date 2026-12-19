@@ -104,27 +104,48 @@ type managedTool struct {
 	entry toolEntry
 }
 
-func enabledManagedTools() (map[string]managedTool, error) {
+type invalidGroupLink struct {
+	group string
+	link  string
+}
+
+func canonicalGroupLink(group string) (present, valid bool) {
+	link := filepath.Join(confD, group+".toml")
+	if _, err := os.Lstat(link); err != nil {
+		return false, false
+	}
+	return true, samePath(link, filepath.Join(groupsDir, group+".toml"))
+}
+
+func collectEnabledManagedTools() (map[string]managedTool, []invalidGroupLink, error) {
 	managed := make(map[string]managedTool)
+	var invalid []invalidGroupLink
 	for _, group := range allGroups() {
-		if !isEnabled(group) {
+		present, valid := canonicalGroupLink(group)
+		if !present {
+			continue
+		}
+		link := filepath.Join(confD, group+".toml")
+		if !valid {
+			invalid = append(invalid, invalidGroupLink{group: group, link: link})
 			continue
 		}
 		path := filepath.Join(groupsDir, group+".toml")
-		link := filepath.Join(confD, group+".toml")
-		if !samePath(link, path) {
-			fmt.Fprintf(os.Stderr, "warning: ignoring %s because %s does not resolve to its group file\n", group, link)
-			continue
-		}
 		entries, err := toolEntriesOfStrict(path)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, invalid, fmt.Errorf("%s: %w", path, err)
 		}
 		for _, entry := range entries {
 			managed[entry.tool] = managedTool{group: group, entry: entry}
 		}
 	}
-	return managed, nil
+	return managed, invalid, nil
+}
+
+func warnInvalidGroupLinks(invalid []invalidGroupLink) {
+	for _, link := range invalid {
+		fmt.Fprintf(os.Stderr, "warning: ignoring %s because %s does not resolve to its group file\n", link.group, link.link)
+	}
 }
 
 type migrationEdit struct {
@@ -148,18 +169,18 @@ func migrationSpecDiff(source, target toolEntry) bool {
 	return strings.TrimSpace(source.value) != strings.TrimSpace(target.value)
 }
 
-func migrationPlan(filter map[string]bool) ([]migrationEdit, []migrationSkip, error) {
-	managed, err := enabledManagedTools()
+func migrationPlanDetailed(filter map[string]bool) ([]migrationEdit, []migrationSkip, []invalidGroupLink, error) {
+	managed, invalid, err := collectEnabledManagedTools()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, invalid, err
 	}
 	configs, err := miseConfigFiles()
 	if err != nil {
-		return nil, nil, fmt.Errorf("mise config ls --json: %w", err)
+		return nil, nil, invalid, fmt.Errorf("mise config ls --json: %w", err)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, invalid, err
 	}
 
 	var edits []migrationEdit
@@ -189,7 +210,7 @@ func migrationPlan(filter map[string]bool) ([]migrationEdit, []migrationSkip, er
 
 		entries, err := toolEntriesOfStrict(config.Path)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", config.Path, err)
+			return nil, nil, invalid, fmt.Errorf("%s: %w", config.Path, err)
 		}
 		byTool := make(map[string]toolEntry, len(entries))
 		for _, entry := range entries {
@@ -225,7 +246,13 @@ func migrationPlan(filter map[string]bool) ([]migrationEdit, []migrationSkip, er
 		}
 		return skips[i].path < skips[j].path
 	})
-	return edits, skips, nil
+	return edits, skips, invalid, nil
+}
+
+func migrationPlan(filter map[string]bool) ([]migrationEdit, []migrationSkip, error) {
+	edits, skips, invalid, err := migrationPlanDetailed(filter)
+	warnInvalidGroupLinks(invalid)
+	return edits, skips, err
 }
 
 func resolveExistingPath(path string) string {

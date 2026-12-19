@@ -49,16 +49,19 @@ mise-group enable media          # 有効化して mise install
 mise-group enable --no-install media  # リンクだけ作る
 mise-group disable media         # 無効化して、そのグループ固有のツールを削除
 mise-group sync                  # 未分類ツールを集めて others グループを再生成
+mise-group sync --check          # others が古ければ非ゼロ終了（書き込みなし）
 mise-group create media          # 空のグループを作る
 mise-group assign --to media ffmpeg  # ffmpeg を media グループへ移す
 mise-group migrate               # 手書き設定に残った重複の掃除を dry-run
 mise-group migrate --apply       # バックアップを作って実際に削除
+mise-group doctor                # リンク・競合・others の鮮度・重複を診断
 mise-group names                 # グループ名だけ（スクリプト用）
 ```
 
-- `sync` は `mise ls --json` を読み、`others` 以外のどのグループにも入っていないツールを `others.toml` に書き出す。設定済みのツールとインストールだけされているツールの両方が対象で、設定済みなら要求バージョンを引き継ぎ、インストールだけなら `latest` にする。`others.toml` は生成ファイルなので、手で編集せず `assign` でツールを移す。`sync` が既存の `config.toml` や `conf.d` を書き換えることはない。`sync` と `assign` はカタログだけを編集するので、グループを有効化するときは別途 `enable` を使う
+- `sync` は `mise ls --json` を読み、`others` 以外のどのグループにも入っていないツールを `others.toml` に書き出す。設定済みのツールとインストールだけされているツールの両方が対象で、設定済みなら要求バージョンを引き継ぎ、インストールだけなら `latest` にする。`others.toml` は生成ファイルなので、手で編集せず `assign` でツールを移す。`sync` が既存の `config.toml` や `conf.d` を書き換えることはない。`sync` と `assign` はカタログだけを編集するので、グループを有効化するときは別途 `enable` を使う。`sync --check` は同じ比較を書き込みなしで行い、`others.toml` が変わる状態なら非ゼロで終了する。dotfiles の CI などに使える
 - `assign --to <group> <tool>...` はグループ間でツールを移し、バージョン指定を保つ。まだどのグループにも入っていなくても、`mise ls` が知っているツールなら直接割り当てられる。グループ名は ASCII の英数字・`.`・`_`・`-` が使える。先頭は英数字で、`.` は連続させたり末尾に置いたりできない
 - `migrate` は `--apply` を付けない限り dry-run。有効なグループが既に管理しているツールだけを、手書きのユーザー設定から消す。安全のため、ここでの「有効」は `conf.d` のリンクがそのグループ定義へ解決される場合に限る。グループ定義・mise-group のリンク・システム設定は触らない。書き込む前に `<path>.bak.<timestamp>` を残す。元の値とグループ側の値が違う場合は警告する。`os` や `allow_builds` のような inline table のオプションが抜ける場合も同様で、そのオプションは失われる
+- `doctor` は読み取り専用の診断。`conf.d` のリンクがグループ定義へ解決されない問題、有効なグループ同士のバージョン競合、古い `others.toml`、`migrate` で消せる重複を報告する。問題が1つでもあれば非ゼロで終了する
 - `disable` は、他の有効な設定にも載っているツールは消さない
 - 有効な2つのグループが**同じツールの異なるバージョン**を指定した場合、競合の解決は mise 本体の仕様に従う：`conf.d/` 内でファイル名が辞書順で最後のファイルのバージョンが勝ち（`zzz.toml` が `aaa.toml` に勝つ）、バージョンの新旧は無関係で、mise 側に警告は出ない。ただし `mise-group enable` は、有効化したグループがこの競合を作る場合に警告を出す（有効化自体は行う）。勝った側のグループを無効化すると、もう一方の pin が要求バージョンになる。その際、他の設定がまだツールを載せている限りアンインストールはされないが、そのバージョンが未インストールなら次の `mise install` まで missing 扱いになる。mise 2026.11.5 で実測確認済み
 - グループ用ディレクトリの場所は環境変数で変えられる：
